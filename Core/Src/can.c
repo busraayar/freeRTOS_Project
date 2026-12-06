@@ -77,18 +77,9 @@ void MX_CAN1_Init(void)
         while(1);
     }
 
-    HAL_CAN_StateTypeDef state;
-    state = HAL_CAN_GetState(&hcan1);
-
-    status = HAL_CAN_Start(&hcan1);
-    if (status != HAL_OK) {
-        while(1);
-    }
-
-    status = HAL_CAN_ActivateNotification(&hcan1, CAN_IT_TX_MAILBOX_EMPTY | CAN_IT_RX_FIFO0_MSG_PENDING);
-    if (status != HAL_OK) {
-        while(1);
-    }
+    /* HAL_CAN_Start ve RX notification burada DEGIL, CAN_StartReception()
+     * icinde yapilir: kesme, task kuyruklari olusmadan once gelirse
+     * ISR gecersiz kuyruk pointer'ina erisir. */
   /* USER CODE END CAN1_Init 2 */
 
 }
@@ -159,6 +150,18 @@ void HAL_CAN_MspDeInit(CAN_HandleTypeDef* canHandle)
 }
 
 /* USER CODE BEGIN 1 */
+
+/* CAN'i baslatir ve RX FIFO0 kesmesini acar. Kuyruklar hazir olduktan
+ * sonra (CAN task icinden) cagrilmalidir. */
+HAL_StatusTypeDef CAN_StartReception(void)
+{
+  HAL_StatusTypeDef status = HAL_CAN_Start(&hcan1);
+  if (status != HAL_OK)
+  {
+    return status;
+  }
+  return HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
+}
 static void CAN1_RX_EnablePullUp(void)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};

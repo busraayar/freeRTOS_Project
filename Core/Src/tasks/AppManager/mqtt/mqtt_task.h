@@ -9,6 +9,7 @@
 #define SRC_TASKS_MQTT_MQTT_AGENT_H_
 
 #define RECEIVED_CAN_ID_FROM_MQTT			"canId"
+#define RECEIVED_CAN_CMD_FROM_MQTT			"cmnd"
 
 typedef enum
 {
@@ -17,10 +18,6 @@ typedef enum
 	MQTT_TOPIC_GET_STATUS,
 	MQTT_TOPIC_SETTINGS
 } mqtt_topic_t;
-
-typedef struct{
-
-}mqttJsonFormat;
 
 void vMQTTTask( void * pvParameters );
 void vTCPInitializeTask( TaskAppQueues_s* pTaskQueues );

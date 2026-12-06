@@ -199,7 +199,10 @@ void vApplicationPingReplyHook( ePingReplyStatus_t eStatus, uint16_t usIdentifie
                not wait more than 10ms trying to send the message if it cannot be
                sent immediately because this function is called from the TCP/IP
                RTOS task - blocking in this function will block the TCP/IP RTOS task. */
-            xQueueSend( xPingReplyQueue, &usIdentifier, 10 / portTICK_PERIOD_MS );
+            if( xPingReplyQueue != NULL )
+            {
+                xQueueSend( xPingReplyQueue, &usIdentifier, 10 / portTICK_PERIOD_MS );
+            }
             break;
 
         case eInvalidChecksum :
@@ -213,6 +216,13 @@ void vApplicationPingReplyHook( ePingReplyStatus_t eStatus, uint16_t usIdentifie
 BaseType_t vSendPing( const int8_t *pcIPAddress )
 {
 	uint16_t usRequestSequenceNumber, usReplySequenceNumber;
+	BaseType_t xResult = pdFAIL;
+
+	if( xPingReplyQueue == NULL )
+	{
+		xPingReplyQueue = xQueueCreate( 1, sizeof( uint16_t ) );
+		if( xPingReplyQueue == NULL ) return pdFAIL;
+	}
 	uint32_t ulIPAddress;
 
 	/* The pcIPAddress parameter holds the destination IP address as a string in
@@ -245,9 +255,11 @@ BaseType_t vSendPing( const int8_t *pcIPAddress )
 			if( usRequestSequenceNumber == usReplySequenceNumber )
 			{
 				/* This was a reply to the request just sent. */
+				xResult = pdPASS;
 			}
 		}
 	}
+	return xResult;
 }
 
 

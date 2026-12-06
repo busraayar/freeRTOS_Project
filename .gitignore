@@ -15,3 +15,5 @@ Release/
 # IDE'nin ürettiği geçici yerel ayar dosyaları
 .settings/
 .launch
+# macOS
+.DS_Store

@@ -18,25 +18,32 @@ F_TCP_UDP_Handler_t xHandler;
 #define mqttTOPIC         "gateaway/test"
 
 #define NUMBER_OF_SUBSCRIPTIONS		3
+#define MQTT_SUBSCRIBE_RETRY_COUNT	3
 #define mqtt_GATEAWAY_COMMAND			"gateaway/cmd"
 #define mqtt_GATEAWAY_STATUS			"gateaway/status"
 #define mqtt_GATEAWAY_STATUS_RSP		"gateaway/status/rsp"
 #define mqtt_GATEAWAY_CAN				"gateaway/settings"
 #define mqtt_GATEAWAY_CAN_RSP			"gateaway/settings/rsp"
+#define mqtt_GATEAWAY_CAN_RX			"gateaway/can/rx"
+
+#define MQTT_MAX_MSGS_PER_LOOP			8u
 
 static uint8_t ucNetworkBuffer[ 1024 ];
-static TaskAppQueues_s* TaskQueuesPtr = UNDEFINED_PTR;
-static TaskHandle_t TcpTaskHandle = UNDEFINED_PTR;
+static TaskAppQueues_s* TaskQueuesPtr = NULL;
+static TaskHandle_t TcpTaskHandle = NULL;
 
 static mqtt_topic_t GetTopicId(const char *topic, uint16_t topicLength);
-static bool MqttPublishFunction( MQTTContext_t xMqttCtx, char* pcPayload, size_t len, const char* topic);
+static bool MqttPublishFunction( MQTTContext_t * pMqttCtx, const char* pcPayload, size_t len, const char* topic);
+static void HandleLedSettings( const char * payload );
+static void HandleIncomingMqttMsg( MQTTContext_t * pMqttCtx, const AppMessage_t * pMsg );
+static void PublishCanFrame( MQTTContext_t * pMqttCtx, const CanMessage_s * pFrame );
 static MQTTStatus_t mqttSubscribeTopic( MQTTContext_t * pMqttContext );
-static void mqttEventCallback( MQTTContext_t * pMqttContext,
-                              MQTTPacketInfo_t * pPacketInfo,
-                              MQTTDeserializedInfo_t * pDeserializedInfo );
-
-
-static bool isNeedPublishRsp = false;
+static bool mqttEventCallback( MQTTContext_t * pMqttContext,
+                               MQTTPacketInfo_t * pPacketInfo,
+                               MQTTDeserializedInfo_t * pDeserializedInfo,
+                               MQTTSuccessFailReasonCode_t * pReasonCode,
+                               MQTTPropBuilder_t * pSendPropsBuffer,
+                               MQTTPropBuilder_t * pGetPropsBuffer );
 
 uint32_t prvGetTimeMs( void )
 {
@@ -83,7 +90,7 @@ static Socket_t prvTcpConnect( void )
 		return FREERTOS_INVALID_SOCKET;
 	}
 
-	receiveTimeout = pdMS_TO_TICKS( 500 );
+	receiveTimeout = pdMS_TO_TICKS( 20 );
 
 	result = FreeRTOS_setsockopt( xSocket,
 									0,
@@ -138,7 +145,7 @@ void vMQTTTask( void * pvParameters )
 {
     ( void ) pvParameters;
 
-    MqttMessage_s queueRxMsg;
+    AppMessage_t queueRxMsg;
     static NetworkContext_t xNetworkCtx;
     static TransportInterface_t xTransport;
     static MQTTContext_t xMqttCtx;
@@ -163,7 +170,7 @@ void vMQTTTask( void * pvParameters )
 	if( MQTT_Init( &xMqttCtx,
 				   &xTransport,
 				   prvGetTimeMs,
-				   ( MQTTEventCallback_t )mqttEventCallback,
+				   mqttEventCallback,
 				   &xBuffer ) != MQTTSuccess )
 	{
 		FreeRTOS_closesocket( xSocket );
@@ -210,13 +217,9 @@ void vMQTTTask( void * pvParameters )
 		for( ;; )
 		{
 			stat = MQTT_ProcessLoop( &xMqttCtx );
-			if( stat == MQTTNeedMoreBytes){
-
-			}else if(stat != MQTTSuccess){
-				FreeRTOS_closesocket( xSocket );
-				xSocket = FREERTOS_INVALID_SOCKET;
-				printf( "Baglanti koptu\r\n" );
-				break;
+			if( ( stat != MQTTSuccess ) && ( stat != MQTTNeedMoreBytes ) ){
+				printf( "Baglanti koptu: %d\r\n", (int)stat );
+				break;   /* Socket dongu sonunda kapatilir. */
 			}
 
 			if( ( xTaskGetTickCount() - xLastPublish ) >= pdMS_TO_TICKS( 5000 ) )
@@ -228,87 +231,34 @@ void vMQTTTask( void * pvParameters )
 									 "{\"tick\": %lu}",
 									 ( unsigned long ) xLastPublish );
 
-				MqttPublishFunction(xMqttCtx, pcPayload, iLen, mqttTOPIC);
+				if( iLen > 0 ) MqttPublishFunction(&xMqttCtx, pcPayload, (size_t)iLen, mqttTOPIC);
 			}
 
-			if(xQueueReceive(TaskQueuesPtr->mqttTaskQueue, &queueRxMsg, MQTT_TASK_QUEUE_RECEIVE_TIMEOUT_MS))
+			/* Ilk mesaj icin kisa bekle, sonra kuyrukta birikenleri bir turda isle
+			 * (CAN trafigi yogunken kuyrugun dolmasini engeller). */
+			TickType_t xWait = MQTT_TASK_QUEUE_RECEIVE_TIMEOUT_MS;
+			for( uint8_t n = 0; n < MQTT_MAX_MSGS_PER_LOOP; n++ )
 			{
-				AppMessage_t appTxMessage = {0};
-
-				switch (queueRxMsg.topic)
+				if( xQueueReceive( TaskQueuesPtr->mqttTaskQueue, &queueRxMsg, xWait ) != pdPASS )
 				{
-					case MQTT_TOPIC_CAN_CMD_SEND:
-					{
-						appTxMessage.TypeId = MQTT_SUBS_MSG_RCV;
-			        	memcpy(&appTxMessage.mqttMsg, &queueRxMsg, sizeof(MqttMessage_s));
+					break;
+				}
+				xWait = 0;
 
-			        	xQueueSend(TaskQueuesPtr->canTaskQueue, &appTxMessage, 0);
+				switch( queueRxMsg.TypeId )
+				{
+					case MQTT_SUBS_MSG_RCV:
+						HandleIncomingMqttMsg( &xMqttCtx, &queueRxMsg );
 						break;
-					}
-					case MQTT_TOPIC_GET_STATUS:
-					{
-						MQTTStatus_t status;
-						status = MQTT_CheckConnectStatus( &xMqttCtx );
-						char sendStatus[ 64 ];
-						uint16_t len = (uint16_t)snprintf( sendStatus, sizeof( sendStatus ),
-																	"{\"status\": %d}", (int)status);
-						bool ret = MqttPublishFunction(xMqttCtx, sendStatus, len, mqtt_GATEAWAY_STATUS_RSP);
-						if(ret) isNeedPublishRsp = false;
 
+					case CAN_MSG_RECEIVED:
+						PublishCanFrame( &xMqttCtx, &queueRxMsg.canMsg );
 						break;
-					}
-					case MQTT_TOPIC_SETTINGS:
-					{
 
-						if( isNeedPublishRsp ){
-							char *pRed = strstr(queueRxMsg.payload, "\"LedRED\"");
-							char *pGreen = strstr(queueRxMsg.payload, "\"LedGREEN\"");
-							char *pBlue = strstr(queueRxMsg.payload, "\"LedBLUE\"");
-
-							if (pRed != NULL) {
-								if (strstr(pRed, "\"ON\"") != NULL) {
-									HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_SET);
-								} else if (strstr(pRed, "\"OFF\"") != NULL) {
-									HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_RESET);
-								}
-							}
-
-							if (pGreen != NULL) {
-								if (strstr(pGreen, "\"ON\"") != NULL) {
-									HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0,  GPIO_PIN_SET);
-								} else if (strstr(pGreen, "\"OFF\"") != NULL) {
-									HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0,  GPIO_PIN_RESET);
-								}
-							}
-
-							if (pBlue != NULL) {
-								if (strstr(pBlue, "\"ON\"") != NULL) {
-									HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7,  GPIO_PIN_SET);
-								} else if (strstr(pBlue, "\"OFF\"") != NULL) {
-									HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7,  GPIO_PIN_RESET);
-								}
-							}
-
-							char pcPayload[ 64 ];
-
-							int iLen = snprintf( pcPayload, sizeof( pcPayload ),
-												 "{\"SUCCESS\":}");
-							bool ret = MqttPublishFunction(xMqttCtx, pcPayload, iLen, mqtt_GATEAWAY_CAN_RSP);
-							if(ret) isNeedPublishRsp = false;
-
-						}
-						break;
-					}
 					default:
 						break;
 				}
-
-
-
 			}
-
-
-			vTaskDelay( pdMS_TO_TICKS( 10 ) );
 		}
 
 		FreeRTOS_closesocket( xSocket );
@@ -318,6 +268,7 @@ void vMQTTTask( void * pvParameters )
 void vTCPInitializeTask( TaskAppQueues_s* pTaskQueues ){
 	BaseType_t xReturned;
 
+	configASSERT(pTaskQueues != NULL && pTaskQueues->mqttTaskQueue != NULL);
 	TaskQueuesPtr = pTaskQueues;
 
 	xReturned = xTaskCreate(
@@ -328,14 +279,10 @@ void vTCPInitializeTask( TaskAppQueues_s* pTaskQueues ){
 			MQTT_TASK_PRIORITY,
 			&TcpTaskHandle);
 
-    if( xReturned == pdPASS )
-    {
-        /* The task was created. Use the task's handle to delete the task. */
-//        vTaskDelete( CanTaskHandle );
-    }
+	configASSERT(xReturned == pdPASS);
 }
 
-static bool MqttPublishFunction( MQTTContext_t xMqttCtx, char* pcPayload, size_t len, const char* topic)
+static bool MqttPublishFunction( MQTTContext_t * pMqttCtx, const char* pcPayload, size_t len, const char* topic)
 {
 	MQTTPublishInfo_t xPub = { 0 };
 	xPub.qos             = MQTTQoS0;
@@ -344,20 +291,107 @@ static bool MqttPublishFunction( MQTTContext_t xMqttCtx, char* pcPayload, size_t
 	xPub.pPayload        = pcPayload;
 	xPub.payloadLength   = ( size_t ) len;
 
-	if( MQTT_Publish( &xMqttCtx,
+	if( MQTT_Publish( pMqttCtx,
 					  &xPub,
 					  0,
 					  NULL ) == MQTTSuccess ){
-		printf( "Publish OK\r\n" );
 		return true;
 	}
+	printf( "Publish FAILED (%s)\r\n", topic );
 	return false;
+}
 
+/* {"LedRED":"ON","LedGREEN":"OFF","LedBLUE":"ON"} */
+static void SetLedFromJson( const char * payload, const char * key, uint16_t pin )
+{
+	const char * p = strstr( payload, key );
+	if( p == NULL ) return;
+
+	p += strlen( key );
+	while( *p == ' ' || *p == ':' ) p++;
+
+	if( strncmp( p, "\"ON\"", 4 ) == 0 ) {
+		HAL_GPIO_WritePin( GPIOB, pin, GPIO_PIN_SET );
+	} else if( strncmp( p, "\"OFF\"", 5 ) == 0 ) {
+		HAL_GPIO_WritePin( GPIOB, pin, GPIO_PIN_RESET );
+	}
+}
+
+static void HandleLedSettings( const char * payload )
+{
+	SetLedFromJson( payload, "\"LedRED\"",   GPIO_PIN_14 );
+	SetLedFromJson( payload, "\"LedGREEN\"", GPIO_PIN_0 );
+	SetLedFromJson( payload, "\"LedBLUE\"",  GPIO_PIN_7 );
+}
+
+/* Broker'dan gelen (abone olunan topic) mesajlari isler. */
+static void HandleIncomingMqttMsg( MQTTContext_t * pMqttCtx, const AppMessage_t * pMsg )
+{
+	switch( pMsg->mqttMsg.topic )
+	{
+		case MQTT_TOPIC_CAN_CMD_SEND:
+		{
+			/* Komutu CAN task'a ilet. */
+			if( xQueueSend( TaskQueuesPtr->canTaskQueue, pMsg, 0 ) != pdPASS )
+			{
+				printf( "CAN queue full, cmd dropped\r\n" );
+			}
+			break;
+		}
+		case MQTT_TOPIC_GET_STATUS:
+		{
+			MQTTStatus_t status = MQTT_CheckConnectStatus( pMqttCtx );
+			char sendStatus[ 64 ];
+			int len = snprintf( sendStatus, sizeof( sendStatus ),
+								"{\"status\": %d}", (int)status );
+			if( len > 0 ) MqttPublishFunction( pMqttCtx, sendStatus, (size_t)len, mqtt_GATEAWAY_STATUS_RSP );
+			break;
+		}
+		case MQTT_TOPIC_SETTINGS:
+		{
+			HandleLedSettings( pMsg->mqttMsg.payload );
+
+			static const char rsp[] = "{\"result\":\"SUCCESS\"}";
+			MqttPublishFunction( pMqttCtx, rsp, sizeof( rsp ) - 1u, mqtt_GATEAWAY_CAN_RSP );
+			break;
+		}
+		default:
+			break;
+	}
+}
+
+/*
+ * CAN'den gelen frame'i JSON olarak gateaway/can/rx topic'ine yayinlar:
+ *   {"canId":"0x100","ext":0,"dlc":3,"data":"0102AB"}
+ * "data" formati gateaway/cmd'deki "cmnd" alaniyla ayni (hex byte dizisi).
+ */
+static void PublishCanFrame( MQTTContext_t * pMqttCtx, const CanMessage_s * pFrame )
+{
+	static const char hex[] = "0123456789ABCDEF";
+	char dataHex[ 2u * 8u + 1u ];
+	uint8_t dlc = ( pFrame->dataLen > 8u ) ? 8u : pFrame->dataLen;
+
+	for( uint8_t i = 0; i < dlc; i++ )
+	{
+		dataHex[ 2u * i ]      = hex[ pFrame->data[ i ] >> 4 ];
+		dataHex[ 2u * i + 1u ] = hex[ pFrame->data[ i ] & 0x0Fu ];
+	}
+	dataHex[ 2u * dlc ] = '\0';
+
+	char payload[ 80 ];
+	int len = snprintf( payload, sizeof( payload ),
+						pFrame->isExtended ? "{\"canId\":\"0x%08lX\",\"ext\":1,\"dlc\":%u,\"data\":\"%s\"}"
+						                   : "{\"canId\":\"0x%03lX\",\"ext\":0,\"dlc\":%u,\"data\":\"%s\"}",
+						( unsigned long ) pFrame->canId, ( unsigned ) dlc, dataHex );
+
+	if( len > 0 && ( size_t ) len < sizeof( payload ) )
+	{
+		MqttPublishFunction( pMqttCtx, payload, ( size_t ) len, mqtt_GATEAWAY_CAN_RX );
+	}
 }
 static mqtt_topic_t GetTopicId(const char *topic,
                                uint16_t topicLength)
 {
-	isNeedPublishRsp = true;
     if ((topicLength == strlen(mqtt_GATEAWAY_COMMAND)) &&
         (memcmp(topic,
                 mqtt_GATEAWAY_COMMAND,
@@ -389,10 +423,8 @@ static MQTTStatus_t mqttSubscribeTopic( MQTTContext_t * pMqttContext )
 {
     MQTTStatus_t xResult = MQTTSuccess;
 
-    uint8_t retryAttempsForSubscribeTopic = 0;
 
     MQTTSubscribeInfo_t xMQTTSubscription[ NUMBER_OF_SUBSCRIPTIONS ];
-    bool xFailedSubscribeToTopic = false;
 
     memset( ( void * ) &xMQTTSubscription, 0x00, sizeof( xMQTTSubscription ) );
 
@@ -408,34 +440,42 @@ static MQTTStatus_t mqttSubscribeTopic( MQTTContext_t * pMqttContext )
     xMQTTSubscription[2].pTopicFilter = mqtt_GATEAWAY_CAN;
     xMQTTSubscription[2].topicFilterLength = strlen( mqtt_GATEAWAY_CAN );
 
-    do {
-    	uint16_t packetId = MQTT_GetPacketId(pMqttContext);
+    for( uint8_t attempt = 0; attempt < MQTT_SUBSCRIBE_RETRY_COUNT; attempt++ )
+    {
+        uint16_t packetId = MQTT_GetPacketId( pMqttContext );
 
-    	MQTTPropBuilder_t propertyBuilder;
-		uint8_t propertyBuffer[ 100 ];
-		size_t propertyBufferLength = sizeof( propertyBuffer );
-		xResult = MQTTPropertyBuilder_Init( &propertyBuilder, propertyBuffer, propertyBufferLength );
+        MQTTPropBuilder_t propertyBuilder;
+        uint8_t propertyBuffer[ 100 ];
+        xResult = MQTTPropertyBuilder_Init( &propertyBuilder, propertyBuffer, sizeof( propertyBuffer ) );
+        if( xResult != MQTTSuccess )
+        {
+            break;
+        }
 
-    	xResult = MQTT_Subscribe(pMqttContext, xMQTTSubscription, NUMBER_OF_SUBSCRIPTIONS, packetId, &propertyBuilder);
-    	retryAttempsForSubscribeTopic++;
+        xResult = MQTT_Subscribe( pMqttContext, xMQTTSubscription, NUMBER_OF_SUBSCRIPTIONS, packetId, &propertyBuilder );
+        if( xResult == MQTTSuccess )
+        {
+            break;
+        }
 
-    	if( xResult == MQTTSuccess ){
-    		xFailedSubscribeToTopic = true;
-    	}
-
-	} while (retryAttempsForSubscribeTopic < NUMBER_OF_SUBSCRIPTIONS &&
-			xFailedSubscribeToTopic);
+        vTaskDelay( pdMS_TO_TICKS( 500 ) );
+    }
 
     return xResult;
 
 }
 
-static void mqttEventCallback( MQTTContext_t * pMqttContext,
-                              MQTTPacketInfo_t * pPacketInfo,
-                              MQTTDeserializedInfo_t * pDeserializedInfo )
+static bool mqttEventCallback( MQTTContext_t * pMqttContext,
+                               MQTTPacketInfo_t * pPacketInfo,
+                               MQTTDeserializedInfo_t * pDeserializedInfo,
+                               MQTTSuccessFailReasonCode_t * pReasonCode,
+                               MQTTPropBuilder_t * pSendPropsBuffer,
+                               MQTTPropBuilder_t * pGetPropsBuffer )
 {
 	( void ) pMqttContext;
-
+	( void ) pReasonCode;
+	( void ) pSendPropsBuffer;
+	( void ) pGetPropsBuffer;
 
 	switch( pPacketInfo->type )
     {
@@ -448,19 +488,26 @@ static void mqttEventCallback( MQTTContext_t * pMqttContext,
 
         	mqtt_topic_t topicID = GetTopicId( publishInfo->pTopicName, publishInfo->topicNameLength );
 
-        	MqttMessage_s mqttRxMessage = {0};
+        	AppMessage_t appMsg = {0};
+        	MqttMessage_s * pRx = &appMsg.mqttMsg;
+        	appMsg.TypeId = MQTT_SUBS_MSG_RCV;
         	size_t payloadLength = publishInfo->payloadLength;
 
-        	if (payloadLength > sizeof(mqttRxMessage.payload))
+        	/* Son byte '\0' icin ayrilir; strstr vb. buffer disina tasmaz. */
+        	if (payloadLength > sizeof(pRx->payload) - 1u)
         	{
-        	    payloadLength = sizeof(mqttRxMessage.payload);
+        	    payloadLength = sizeof(pRx->payload) - 1u;
         	}
 
-        	mqttRxMessage.topic = topicID;
-        	mqttRxMessage.payloadLength = payloadLength;
-        	memcpy(mqttRxMessage.payload, publishInfo->pPayload, mqttRxMessage.payloadLength);
+        	pRx->topic = topicID;
+        	pRx->payloadLength = (uint16_t)payloadLength;
+        	memcpy(pRx->payload, publishInfo->pPayload, pRx->payloadLength);
 
-        	xQueueSend(TaskQueuesPtr->mqttTaskQueue, &mqttRxMessage, 0);
+        	if( xQueueSend(TaskQueuesPtr->mqttTaskQueue, &appMsg, 0) != pdPASS )
+        	{
+        		/* Kuyruk dolu: mesaj atlanir, baglanti koparilmaz. */
+        		printf( "MQTT queue full, msg dropped\r\n" );
+        	}
 
         	break;
         }
@@ -477,7 +524,9 @@ static void mqttEventCallback( MQTTContext_t * pMqttContext,
             break;
 
         default:
-
             break;
     }
+
+    /* false donulurse coreMQTT MQTTEventCallbackFailed verip baglantiyi dusurur. */
+    return true;
 }

@@ -116,8 +116,9 @@ int main(void)
   SCB_DisableICache();
   SCB_DisableDCache();
 
-  TaskQueues.mqttTaskQueue = xQueueCreate(TASK_QUEUE_LENGTH_MQTT, sizeof(MqttMessage_s));
+  TaskQueues.mqttTaskQueue = xQueueCreate(TASK_QUEUE_LENGTH_MQTT, sizeof(AppMessage_t));
   TaskQueues.canTaskQueue = xQueueCreate(TASK_QUEUE_LENGTH_CAN, sizeof(AppMessage_t));
+  configASSERT(TaskQueues.mqttTaskQueue != NULL && TaskQueues.canTaskQueue != NULL);
 
 
   vStartNetwork();
