@@ -15,16 +15,9 @@ F_TCP_UDP_Handler_t xHandler;
 #define mqttBROKER_IP     "192.168.2.10"
 #define mqttBROKER_PORT   ( 1883U )
 #define mqttCLIENT_ID     "stm32-gateway-01"
-#define mqttTOPIC         "gateaway/test"
 
 #define NUMBER_OF_SUBSCRIPTIONS		3
 #define MQTT_SUBSCRIBE_RETRY_COUNT	3
-#define mqtt_GATEAWAY_COMMAND			"gateaway/cmd"
-#define mqtt_GATEAWAY_STATUS			"gateaway/status"
-#define mqtt_GATEAWAY_STATUS_RSP		"gateaway/status/rsp"
-#define mqtt_GATEAWAY_CAN				"gateaway/settings"
-#define mqtt_GATEAWAY_CAN_RSP			"gateaway/settings/rsp"
-#define mqtt_GATEAWAY_CAN_RX			"gateaway/can/rx"
 
 #define MQTT_MAX_MSGS_PER_LOOP			8u
 
@@ -32,9 +25,7 @@ static uint8_t ucNetworkBuffer[ 1024 ];
 static TaskAppQueues_s* TaskQueuesPtr = NULL;
 static TaskHandle_t TcpTaskHandle = NULL;
 
-static mqtt_topic_t GetTopicId(const char *topic, uint16_t topicLength);
 static bool MqttPublishFunction( MQTTContext_t * pMqttCtx, const char* pcPayload, size_t len, const char* topic);
-static void HandleLedSettings( const char * payload );
 static void HandleIncomingMqttMsg( MQTTContext_t * pMqttCtx, const AppMessage_t * pMsg );
 static void PublishCanFrame( MQTTContext_t * pMqttCtx, const CanMessage_s * pFrame );
 static MQTTStatus_t mqttSubscribeTopic( MQTTContext_t * pMqttContext );
@@ -255,6 +246,14 @@ void vMQTTTask( void * pvParameters )
 						PublishCanFrame( &xMqttCtx, &queueRxMsg.canMsg );
 						break;
 
+					case MQTT_PUBL_MSG_SEND:   /* CAN task'in settings yaniti */
+						if( queueRxMsg.mqttMsg.topic == MQTT_TOPIC_SETTINGS )
+						{
+							MqttPublishFunction( &xMqttCtx, queueRxMsg.mqttMsg.payload,
+												 queueRxMsg.mqttMsg.payloadLength, mqtt_GATEAWAY_CAN_RSP );
+						}
+						break;
+
 					default:
 						break;
 				}
@@ -301,29 +300,6 @@ static bool MqttPublishFunction( MQTTContext_t * pMqttCtx, const char* pcPayload
 	return false;
 }
 
-/* {"LedRED":"ON","LedGREEN":"OFF","LedBLUE":"ON"} */
-static void SetLedFromJson( const char * payload, const char * key, uint16_t pin )
-{
-	const char * p = strstr( payload, key );
-	if( p == NULL ) return;
-
-	p += strlen( key );
-	while( *p == ' ' || *p == ':' ) p++;
-
-	if( strncmp( p, "\"ON\"", 4 ) == 0 ) {
-		HAL_GPIO_WritePin( GPIOB, pin, GPIO_PIN_SET );
-	} else if( strncmp( p, "\"OFF\"", 5 ) == 0 ) {
-		HAL_GPIO_WritePin( GPIOB, pin, GPIO_PIN_RESET );
-	}
-}
-
-static void HandleLedSettings( const char * payload )
-{
-	SetLedFromJson( payload, "\"LedRED\"",   GPIO_PIN_14 );
-	SetLedFromJson( payload, "\"LedGREEN\"", GPIO_PIN_0 );
-	SetLedFromJson( payload, "\"LedBLUE\"",  GPIO_PIN_7 );
-}
-
 /* Broker'dan gelen (abone olunan topic) mesajlari isler. */
 static void HandleIncomingMqttMsg( MQTTContext_t * pMqttCtx, const AppMessage_t * pMsg )
 {
@@ -349,10 +325,13 @@ static void HandleIncomingMqttMsg( MQTTContext_t * pMqttCtx, const AppMessage_t 
 		}
 		case MQTT_TOPIC_SETTINGS:
 		{
-			HandleLedSettings( pMsg->mqttMsg.payload );
-
-			static const char rsp[] = "{\"result\":\"SUCCESS\"}";
-			MqttPublishFunction( pMqttCtx, rsp, sizeof( rsp ) - 1u, mqtt_GATEAWAY_CAN_RSP );
+			/* Ayar CAN uzerinden uygulanir, yaniti CAN task uretir. */
+			if( xQueueSend( TaskQueuesPtr->canTaskQueue, pMsg, 0 ) != pdPASS )
+			{
+				char rsp[ MAX_MQTT_MSG_LENGTH ];
+				size_t len = Parser_ResultToJson( "queue_full", rsp, sizeof( rsp ) );
+				if( len > 0u ) MqttPublishFunction( pMqttCtx, rsp, len, mqtt_GATEAWAY_CAN_RSP );
+			}
 			break;
 		}
 		default:
@@ -360,63 +339,13 @@ static void HandleIncomingMqttMsg( MQTTContext_t * pMqttCtx, const AppMessage_t 
 	}
 }
 
-/*
- * CAN'den gelen frame'i JSON olarak gateaway/can/rx topic'ine yayinlar:
- *   {"canId":"0x100","ext":0,"dlc":3,"data":"0102AB"}
- * "data" formati gateaway/cmd'deki "cmnd" alaniyla ayni (hex byte dizisi).
- */
+/* CAN'den gelen frame'i JSON olarak gateaway/can/rx topic'ine yayinlar. */
 static void PublishCanFrame( MQTTContext_t * pMqttCtx, const CanMessage_s * pFrame )
 {
-	static const char hex[] = "0123456789ABCDEF";
-	char dataHex[ 2u * 8u + 1u ];
-	uint8_t dlc = ( pFrame->dataLen > 8u ) ? 8u : pFrame->dataLen;
-
-	for( uint8_t i = 0; i < dlc; i++ )
-	{
-		dataHex[ 2u * i ]      = hex[ pFrame->data[ i ] >> 4 ];
-		dataHex[ 2u * i + 1u ] = hex[ pFrame->data[ i ] & 0x0Fu ];
-	}
-	dataHex[ 2u * dlc ] = '\0';
-
 	char payload[ 80 ];
-	int len = snprintf( payload, sizeof( payload ),
-						pFrame->isExtended ? "{\"canId\":\"0x%08lX\",\"ext\":1,\"dlc\":%u,\"data\":\"%s\"}"
-						                   : "{\"canId\":\"0x%03lX\",\"ext\":0,\"dlc\":%u,\"data\":\"%s\"}",
-						( unsigned long ) pFrame->canId, ( unsigned ) dlc, dataHex );
+	size_t len = Parser_CanFrameToJson( pFrame, payload, sizeof( payload ) );
 
-	if( len > 0 && ( size_t ) len < sizeof( payload ) )
-	{
-		MqttPublishFunction( pMqttCtx, payload, ( size_t ) len, mqtt_GATEAWAY_CAN_RX );
-	}
-}
-static mqtt_topic_t GetTopicId(const char *topic,
-                               uint16_t topicLength)
-{
-    if ((topicLength == strlen(mqtt_GATEAWAY_COMMAND)) &&
-        (memcmp(topic,
-                mqtt_GATEAWAY_COMMAND,
-                topicLength) == 0))
-    {
-        return MQTT_TOPIC_CAN_CMD_SEND;
-    }
-
-    if ((topicLength == strlen(mqtt_GATEAWAY_STATUS)) &&
-        (memcmp(topic,
-                mqtt_GATEAWAY_STATUS,
-                topicLength) == 0))
-    {
-        return MQTT_TOPIC_GET_STATUS;
-    }
-
-    if ((topicLength == strlen(mqtt_GATEAWAY_CAN)) &&
-        (memcmp(topic,
-                mqtt_GATEAWAY_CAN,
-                topicLength) == 0))
-    {
-        return MQTT_TOPIC_SETTINGS;
-    }
-
-    return MQTT_TOPIC_UNKNOWN;
+	if( len > 0u ) MqttPublishFunction( pMqttCtx, payload, len, mqtt_GATEAWAY_CAN_RX );
 }
 
 static MQTTStatus_t mqttSubscribeTopic( MQTTContext_t * pMqttContext )
@@ -486,7 +415,7 @@ static bool mqttEventCallback( MQTTContext_t * pMqttContext,
         {
         	const MQTTPublishInfo_t *publishInfo = pDeserializedInfo->pPublishInfo;
 
-        	mqtt_topic_t topicID = GetTopicId( publishInfo->pTopicName, publishInfo->topicNameLength );
+        	mqtt_topic_t topicID = Parser_GetTopicId( publishInfo->pTopicName, publishInfo->topicNameLength );
 
         	AppMessage_t appMsg = {0};
         	MqttMessage_s * pRx = &appMsg.mqttMsg;

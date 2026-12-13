@@ -5,15 +5,13 @@
  *      Author: busra.ayar
  */
 #include "rtos.h"
-#include <stdlib.h>
 #include <stdio.h>
 #include <stdbool.h>
-#include <ctype.h>
 #include "can.h"
 #include "../../Core/Src/app_config.h"
 
-#define CAN_STD_ID_MAX          0x7FFu
-#define CAN_MAX_DATA_LEN        8u
+/* LED ayar frame'i loopback'ten bu surede donmezse hata yaniti gonderilir. */
+#define SETTINGS_CAN_TIMEOUT_TICK   pdMS_TO_TICKS( 100 )
 
 /*
  * CAN TASK CREATE
@@ -25,7 +23,15 @@ static volatile uint32_t canToMqttDropCount = 0;   /* MQTT'ye iletilemeyen CAN f
 extern CAN_HandleTypeDef hcan1;
 
 static bool CAN_Send(const CanMessage_s* msg);
-static bool parseCanCmdFromJson(const char* json, CanMessage_s* outMsg);
+static void HandleSettings(const char* json);
+static void ApplyLedSettings(const LedSettings_s* settings);
+static void SendSettingsResponse(const char* errorReason);
+static void CheckSettingsTimeout(void);
+
+/* CAN'e gonderilmis, loopback'ten donmesi beklenen LED ayar frame'leri.
+ * Sadece CAN task kullanir. */
+static uint32_t pendingSettingsCount = 0;
+static TickType_t lastSettingsTick = 0;
 
 static void canTaskFunc( void * pvParameters )
 {
@@ -41,6 +47,8 @@ static void canTaskFunc( void * pvParameters )
 
     for( ;; )
     {
+    	CheckSettingsTimeout();
+
     	if(xQueueReceive(TaskQueuesPtr->canTaskQueue, &queueRxMsg, CAN_CONNECTION_TIMEOUT_TICK) != pdPASS){
     		continue;
     	}
@@ -55,7 +63,7 @@ static void canTaskFunc( void * pvParameters )
 				{
 					CanMessage_s canMsg = {0};
 
-					if (parseCanCmdFromJson(mqttReceivedMsg->payload, &canMsg))
+					if (Parser_CanCmdFromJson(mqttReceivedMsg->payload, &canMsg))
 					{
 						if (!CAN_Send(&canMsg))
 						{
@@ -68,6 +76,9 @@ static void canTaskFunc( void * pvParameters )
 					}
 					break;
 				}
+				case MQTT_TOPIC_SETTINGS:
+					HandleSettings(mqttReceivedMsg->payload);
+					break;
 				default:
 					break;
 			}
@@ -90,6 +101,20 @@ static void canTaskFunc( void * pvParameters )
 					HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7,  GPIO_PIN_SET);
 					HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_SET);
 					break;
+				case CAN_ID_LED_SETTINGS:
+				{
+					LedSettings_s settings;
+					if (Parser_LedSettingsFromCan(canReceivedMsg, &settings))
+					{
+						ApplyLedSettings(&settings);
+						if (pendingSettingsCount > 0u)
+						{
+							pendingSettingsCount--;
+							SendSettingsResponse(NULL);
+						}
+					}
+					break;
+				}
 				case 0x111:
 				case 0x002:
 					break;
@@ -162,61 +187,72 @@ static bool CAN_Send(const CanMessage_s* msg)
     return HAL_CAN_AddTxMessage(&hcan1, &txHeader, (uint8_t*)msg->data, &txMailbox) == HAL_OK;
 }
 
-/* "key": "value" yapisinda, key'e ait string degerin ilk karakterini dondurur. */
-static const char* findJsonStringValue(const char* json, const char* quotedKey)
+/* gateaway/settings: JSON -> CAN frame. LED'ler burada degil, frame
+ * loopback'ten geri gelince surulur; SUCCESS yaniti da o zaman gonderilir. */
+static void HandleSettings(const char* json)
 {
-    const char* p = strstr(json, quotedKey);
-    if (p == NULL) return NULL;
+    LedSettings_s settings;
+    CanMessage_s canMsg;
 
-    p += strlen(quotedKey);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != ':') return NULL;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    return (*p == '"') ? (p + 1) : NULL;
-}
-
-static int hexNibble(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    c = (char)toupper((unsigned char)c);
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-/*
- * Beklenen format:
- *   {"canId":"0x123","cmnd":"01AABB"}
- * canId : hex string (0x on eki opsiyonel), en fazla 0x7FF
- * cmnd  : hex byte dizisi, en fazla 8 byte (16 karakter)
- */
-static bool parseCanCmdFromJson(const char* json, CanMessage_s* outMsg)
-{
-    if (json == NULL || outMsg == NULL) return false;
-
-    const char* idStr = findJsonStringValue(json, "\"" RECEIVED_CAN_ID_FROM_MQTT "\"");
-    if (idStr == NULL) return false;
-
-    char* end = NULL;
-    unsigned long canId = strtoul(idStr, &end, 16);
-    if (end == idStr || *end != '"' || canId > CAN_STD_ID_MAX) return false;
-    outMsg->canId = (uint32_t)canId;
-
-    outMsg->dataLen = 0;
-    const char* dataStr = findJsonStringValue(json, "\"" RECEIVED_CAN_CMD_FROM_MQTT "\"");
-    if (dataStr == NULL) return true;   /* Data'siz (DLC=0) frame. */
-
-    while (*dataStr != '"' && *dataStr != '\0')
+    if (!Parser_LedSettingsFromJson(json, &settings))
     {
-        int hi = hexNibble(dataStr[0]);
-        int lo = (hi >= 0) ? hexNibble(dataStr[1]) : -1;
-        if (lo < 0 || outMsg->dataLen >= CAN_MAX_DATA_LEN) return false;
-
-        outMsg->data[outMsg->dataLen++] = (uint8_t)((hi << 4) | lo);
-        dataStr += 2;
+        SendSettingsResponse("invalid_settings");
+        return;
     }
 
-    return *dataStr == '"';
+    Parser_LedSettingsToCan(&settings, &canMsg);
+    if (!CAN_Send(&canMsg))
+    {
+        SendSettingsResponse("can_send_failed");
+        return;
+    }
+
+    pendingSettingsCount++;
+    lastSettingsTick = xTaskGetTickCount();
+}
+
+static void ApplyLed(const LedSettings_s* settings, uint8_t bit, uint16_t pin)
+{
+    if (settings->mask & bit)
+    {
+        HAL_GPIO_WritePin(GPIOB, pin, (settings->state & bit) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    }
+}
+
+static void ApplyLedSettings(const LedSettings_s* settings)
+{
+    ApplyLed(settings, LED_RED_BIT,   GPIO_PIN_14);
+    ApplyLed(settings, LED_GREEN_BIT, GPIO_PIN_0);
+    ApplyLed(settings, LED_BLUE_BIT,  GPIO_PIN_7);
+}
+
+/* Yaniti publish etmesi icin MQTT task'a iletir. errorReason NULL ise SUCCESS. */
+static void SendSettingsResponse(const char* errorReason)
+{
+    AppMessage_t rsp = {0};
+
+    rsp.TypeId = MQTT_PUBL_MSG_SEND;
+    rsp.mqttMsg.topic = MQTT_TOPIC_SETTINGS;
+    rsp.mqttMsg.payloadLength = (uint16_t)Parser_ResultToJson(errorReason, rsp.mqttMsg.payload,
+                                                              sizeof(rsp.mqttMsg.payload));
+
+    if (xQueueSend(TaskQueuesPtr->mqttTaskQueue, &rsp, 0) != pdPASS)
+    {
+        printf("MQTT queue full, settings rsp dropped\r\n");
+    }
+}
+
+static void CheckSettingsTimeout(void)
+{
+    if (pendingSettingsCount > 0u &&
+        (xTaskGetTickCount() - lastSettingsTick) > SETTINGS_CAN_TIMEOUT_TICK)
+    {
+        while (pendingSettingsCount > 0u)
+        {
+            pendingSettingsCount--;
+            SendSettingsResponse("can_timeout");
+        }
+    }
 }
 
 void CanTaskCreate(  TaskAppQueues_s* pTaskQueues ){

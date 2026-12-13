@@ -17,3 +17,4 @@ Release/
 .launch
 # macOS
 .DS_Store
+Tests/build/
